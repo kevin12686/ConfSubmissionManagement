@@ -10469,6 +10469,39 @@ class ViewWorkflowSmokeTests(EditorialAcceptanceTestCase):
         self.assertContains(partial, "Ada Lovelace")
         self.assertContains(partial, "Existing editorial reason")
 
+    def test_title_author_page_warns_only_for_affected_extracted_authors(self):
+        self.make_master_paper("P001", "Sample paper", "")
+        affected = "Alex Val\u00b4eno"
+        authors = f"{affected}, In\u00e9s Vale, and Sam O'Connell-Roux"
+        submission = self.make_final_submission(
+            final_submission_id="ACCENT1",
+            paper_id_filled="P001",
+            extracted_title="Sample paper",
+            extracted_authors=authors,
+            title_author_review_status="review_ok",
+        )
+        self.make_master_paper("P002", "Different paper", "")
+        self.make_final_submission(
+            final_submission_id="ACCENT2",
+            paper_id_filled="P002",
+            extracted_title="Title with standalone \u00b4",
+            final_submission_authors=affected,
+            extracted_authors="Bela Vale\u0301no and Sam O\u2019Connell-Roux",
+        )
+        url = reverse("submissions:title_author_extraction")
+
+        response = self.client.get(url, {"filter": "review_ok"})
+        self.assertContains(response, "Possible detached accent", count=1)
+        self.assertEqual(
+            response.context["rows"][0]["authors_with_accent_warning"], [affected]
+        )
+        response = self.client.get(url, {"filter": "all", "q": "ACCENT2"}, HTTP_HX_REQUEST="true")
+        self.assertNotContains(response, "Possible detached accent")
+
+        submission.refresh_from_db()
+        self.assertEqual(submission.extracted_authors, authors)
+        self.assertEqual(submission.title_author_review_status, "review_ok")
+
     def test_title_author_page_emphasizes_title_match_check(self):
         self.make_master_paper("P001", "Bridging Disciplines", "Ada")
         submission = self.make_final_submission(

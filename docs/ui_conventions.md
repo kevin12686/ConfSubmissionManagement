@@ -175,6 +175,11 @@ Execution history describes individual attempts, not overall batch completion.
 | PDF open action | Shared PDF.js URL/tag, exact originating file endpoint |
 | PDF reader | Full viewport, compact toolbar, Fit page / Single default, optional continuous mode and lazy thumbnails |
 
+Title/Author Review shows detached-accent advisories next to extracted authors
+on the card and beside the corresponding author in the sample header. Wrap
+the sample warning when space is limited. Keep author badge colors tied to
+the existing PDF match states.
+
 Reader wheel and keyboard share boundary/gesture logic. Inputs/toolbars retain
 normal behavior. Open directly / Download keep the same file identity.
 No PDF scripting, editing or serialized output enters editorial data.

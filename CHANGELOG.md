@@ -13,6 +13,12 @@
 This file records user-visible releases. Detailed implementation history remains
 available in Git.
 
+## 1.31.10 - Unreleased
+
+- Show **Possible detached accent** below Extracted Authors and beside affected
+  authors in Review Sample headers. The advisory preserves extracted text,
+  highlight matching and review decisions.
+
 ## 1.31.9 - Unreleased
 
 - Use the configured GPU first for **Compare without saving**, with the same

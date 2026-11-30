@@ -212,6 +212,12 @@
                     <div class="mb-2">
                         <div class="small text-muted">Extracted Authors</div>
                         <div class="border rounded p-2 bg-light">{{ item.extracted_authors|default:"Missing" }}</div>
+                        {% if row.authors_with_accent_warning %}
+                            <div class="alert alert-warning d-block small mt-2 mb-0 py-2 px-3 text-break">
+                                <strong>Possible detached accent</strong>
+                                <div>{{ row.authors_with_accent_warning|join:"; " }}</div>
+                            </div>
+                        {% endif %}
                     </div>
                     {% if item.title_author_extraction_message %}
                         <div class="small text-muted">{{ item.title_author_extraction_message }}</div>

@@ -10,6 +10,7 @@ from django.utils import timezone
 
 from submissions.models import AppSetting, FinalSubmission, InitialPaper
 from submissions.services.audit import audit_failure, audit_success
+from submissions.services.author_accent_warnings import has_possible_detached_accent
 from submissions.services.checks import reset_author_number_exception, split_authors
 from submissions.services.builtin_title_author_extractor import get_title_author
 from submissions.services.file_inspection import FileInspectionContext
@@ -1113,6 +1114,11 @@ def hydrate_title_author_extraction_rows(rows):
                 "publication_pdf": publication_pdf_info(submission),
                 "image_url": verification_image_url(submission),
                 "image_dimensions": verification_image_dimensions(submission),
+                "authors_with_accent_warning": [
+                    name
+                    for name in dict.fromkeys(split_authors(submission.extracted_authors))
+                    if has_possible_detached_accent(name)
+                ],
                 "title_match": evaluate_extracted_title_match(
                     submission,
                     save=False,

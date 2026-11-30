@@ -8,6 +8,8 @@ from pathlib import Path
 
 import fitz
 
+from submissions.services.author_accent_warnings import has_possible_detached_accent
+
 
 HEADER_PADDING = 10
 HEADER_GAP = 6
@@ -16,6 +18,8 @@ BODY_FONT_SIZE = 9
 BODY_LINE_HEIGHT = 12
 LABEL_FONT_SIZE = 7
 AUTHOR_BADGE_WIDTH = 24
+AUTHOR_WARNING_TEXT = "Possible detached accent"
+AUTHOR_WARNING_GAP = 8
 DEFAULT_CONTENT_FRACTION = 1 / 3
 MAX_CONTENT_FRACTION = 0.60
 BLANK_PIXEL_THRESHOLD = 252
@@ -53,6 +57,13 @@ class _AuthorWordMatch:
 class _AuthorTextMatch:
     rects: tuple[fitz.Rect, ...]
     partial: bool
+
+
+@dataclass(frozen=True)
+class _AuthorWarningLayout:
+    x: float
+    line_offset: int
+    lines: list[str]
 
 
 def generate_verification_image(
@@ -212,12 +223,15 @@ def _build_header_layout(
         content_width,
         BODY_FONT_SIZE,
     )
-    author_lines = [
-        _wrap_text(author, content_width - AUTHOR_BADGE_WIDTH - 8, BODY_FONT_SIZE)
-        for author in authors
+    author_width = content_width - AUTHOR_BADGE_WIDTH - 8
+    author_lines = [_wrap_text(author, author_width, BODY_FONT_SIZE) for author in authors]
+    author_warnings = [
+        _author_warning_layout(author, lines, author_width)
+        for author, lines in zip(authors, author_lines, strict=True)
     ]
     if not author_lines:
         author_lines = [["Missing extracted authors"]]
+        author_warnings = [None]
         author_match_states = ["missing"]
     else:
         provided_states = list(author_match_states or [])
@@ -247,8 +261,12 @@ def _build_header_layout(
     authors_label_top = y
     y += LABEL_FONT_SIZE + 4
     authors_top = y
-    for lines in author_lines:
-        y += max(len(lines), 1) * BODY_LINE_HEIGHT + 3
+    author_row_heights = [
+        max(len(lines), warning.line_offset + len(warning.lines) if warning else 0)
+        * BODY_LINE_HEIGHT + 3
+        for lines, warning in zip(author_lines, author_warnings, strict=True)
+    ]
+    y += sum(author_row_heights)
     y += HEADER_PADDING
 
     return {
@@ -261,9 +279,22 @@ def _build_header_layout(
         "title_top": title_top,
         "author_lines": author_lines,
         "author_match_states": author_match_states,
+        "author_warnings": author_warnings,
+        "author_row_heights": author_row_heights,
         "authors_label_top": authors_label_top,
         "authors_top": authors_top,
     }
+
+
+def _author_warning_layout(author, lines, width):
+    if not has_possible_detached_accent(author):
+        return None
+    x = _text_width(lines[-1], BODY_FONT_SIZE) + AUTHOR_WARNING_GAP
+    if x + _text_width(AUTHOR_WARNING_TEXT, BODY_FONT_SIZE) <= width:
+        return _AuthorWarningLayout(x, len(lines) - 1, [AUTHOR_WARNING_TEXT])
+    return _AuthorWarningLayout(
+        0, len(lines), _wrap_text(AUTHOR_WARNING_TEXT, width, BODY_FONT_SIZE)
+    )
 
 
 def _draw_header(page, layout, page_width):
@@ -365,15 +396,26 @@ def _draw_header(page, layout, page_width):
                 7,
                 badge_text,
             )
+            author_x = HEADER_PADDING + AUTHOR_BADGE_WIDTH + 8
             _draw_lines(
                 page,
                 lines,
-                HEADER_PADDING + AUTHOR_BADGE_WIDTH + 8,
+                author_x,
                 y,
                 BODY_FONT_SIZE,
                 author_text,
             )
-        y += max(len(lines), 1) * BODY_LINE_HEIGHT + 3
+            warning = layout["author_warnings"][index - 1]
+            if warning:
+                _draw_lines(
+                    page,
+                    warning.lines,
+                    author_x + warning.x,
+                    y + warning.line_offset * BODY_LINE_HEIGHT,
+                    BODY_FONT_SIZE,
+                    (0.48, 0.26, 0.03),
+                )
+        y += layout["author_row_heights"][index - 1]
 
     page.draw_line(
         fitz.Point(0, layout["height"] - 1),

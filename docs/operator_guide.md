@@ -135,6 +135,13 @@ In **Title/Author Review**:
 3. Use Red Flag if formatting needs correction and re-extraction.
 4. Mark Review OK when the metadata/differences have been reviewed.
 
+**Possible detached accent** appears below Extracted Authors and next to the
+affected names in newly rendered Review Samples. Compare those names with the
+PDF, even when their outlines indicate a match. The advisory only flags
+standalone or unattached accent marks and preserves the extracted spelling.
+Existing images keep their original contents until the review sample is generated
+again. Re-extraction and manual override retain their usual review resets.
+
 Review OK is the completion decision. A reviewed title difference is Tracked
 information, not a second mandatory Confirm match task.
 

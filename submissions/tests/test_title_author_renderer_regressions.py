@@ -4,6 +4,10 @@ from pathlib import Path
 import fitz
 from django.test import SimpleTestCase
 
+from submissions.services.author_accent_warnings import (
+    LATIN_COMBINING_ACCENTS,
+    has_possible_detached_accent,
+)
 from submissions.services.title_author_verification import (
     _build_header_layout,
     _draw_header,
@@ -18,6 +22,60 @@ from submissions.services.title_author_verification import (
 
 
 class TitleAuthorRendererRegressionTests(SimpleTestCase):
+    def test_detached_accent_warning_covers_latin_marks_without_flagging_attached_marks(self):
+        self.assertEqual(len(LATIN_COMBINING_ACCENTS), 25)
+        for accent in LATIN_COMBINING_ACCENTS:
+            with self.subTest(accent=f"U+{ord(accent):04X}"):
+                self.assertTrue(has_possible_detached_accent(f"Ada {accent}Vale"))
+                self.assertFalse(has_possible_detached_accent(f"Ada Vale{accent}"))
+
+        for name in ("Vale\u02dcno", "Val\u00b4eno", "Val\u02c7eno", "Val\u02dbeno"):
+            with self.subTest(name=name):
+                self.assertTrue(has_possible_detached_accent(name))
+
+        for name in (
+            "Val\u00e9no",
+            "Vale\u0302\u0301no",
+            "O'Connor",
+            "O\u2019Connor",
+            "Vale-Roux",
+            "Vale ~ Roux",
+            "Vale ^ Roux",
+            "Vale ` Roux",
+            "Vale \u034fRoux",
+        ):
+            with self.subTest(name=name):
+                self.assertFalse(has_possible_detached_accent(name))
+
+    def test_header_draws_warning_after_only_affected_author_and_wraps(self):
+        affected_author = "Alexandria Vale\u02dcno"
+        clean_author = "Bela Val\u00e9no"
+        for width, inline in ((420, True), (200, False)):
+            with self.subTest(width=width), fitz.open() as document:
+                layout = _build_header_layout(
+                    width,
+                    "paper.pdf",
+                    "Sample title",
+                    [affected_author, clean_author],
+                    "BUILT-IN",
+                    ["matched", "missing"],
+                )
+                page = document.new_page(width=width, height=layout["height"])
+                _draw_header(page, layout, width)
+
+                author_rect, = page.search_for(affected_author)
+                warning_rect, = page.search_for("Possible detached accent")
+                clean_rect, = page.search_for(clean_author)
+                if inline:
+                    self.assertAlmostEqual(warning_rect.y0, author_rect.y0)
+                    self.assertGreater(warning_rect.x0, author_rect.x1)
+                else:
+                    self.assertGreater(warning_rect.y0, author_rect.y1)
+                self.assertLess(warning_rect.y1, clean_rect.y0)
+                self.assertLess(warning_rect.x1, width)
+                self.assertGreater(clean_rect.y0, author_rect.y1)
+                self.assertEqual(layout["author_match_states"], ["matched", "missing"])
+
     def test_unicode_header_text_is_embedded_without_base14_glyph_loss(self):
         document = fitz.open()
         try:
