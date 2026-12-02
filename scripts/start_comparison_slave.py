@@ -62,6 +62,17 @@ def validate_config(config, *, gpu):
     backend = service.get("environment", {}).get("CFM_OCR_BACKEND")
     if backend != ("cuda" if gpu else "cpu"):
         raise DeploymentError("Worker backend does not match the explicit CPU/GPU selection.")
+    if gpu:
+        devices = service.get("devices", [])
+        device = devices[0] if isinstance(devices, list) and len(devices) == 1 else None
+        if isinstance(device, dict):
+            # Compose also serializes devices as normalized source/target mappings.
+            source = device.get("source")
+            device = source if device.get("target") == source and device.get("permissions", "rwm") == "rwm" else None
+        reservations = service.get("deploy", {}).get("resources", {}).get("reservations", {})
+        if (not isinstance(device, str) or not re.fullmatch(r"nvidia\.com/gpu=(?:[0-9]+|GPU-[a-fA-F0-9-]+)", device)
+                or service.get("gpus") or reservations.get("devices")):
+            raise DeploymentError("GPU worker requires one native NVIDIA CDI device. Set CFM_SLAVE_GPU_DEVICE to its index or GPU UUID from nvidia-ctk cdi list; do not mix CDI and GPU reservations.")
     if not service.get("healthcheck", {}).get("test") or service["healthcheck"].get("disable"):
         raise DeploymentError("Worker deployment requires its readiness healthcheck.")
     source = config.get("secrets", {}).get("clients", {}).get("file", "")
@@ -150,6 +161,8 @@ def deploy(env_file, *, gpu=False, dry_run=False, wait_seconds=240):
         except DeploymentError:
             pass
         print("Worker preflight failed; the existing worker was not stopped or recreated.", file=sys.stderr)
+        if gpu:
+            print("Check native Docker CDI and the selected device with nvidia-ctk cdi list, then check CUDA and model prerequisites.", file=sys.stderr)
         raise
     print("Preflight passed; starting worker and waiting for readiness...")
     try:

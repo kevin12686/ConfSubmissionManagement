@@ -404,7 +404,14 @@ class DeploymentConfigTests(SimpleTestCase):
         self.assertEqual(gpu["environment"]["CFM_RAPIDOCR_TIMEOUT"], "300")
         self.assertEqual(gpu["volumes"], base["volumes"])
         self.assertEqual(gpu["mem_limit"], base["mem_limit"])
-        self.assertEqual(gpu["deploy"]["resources"]["reservations"]["devices"][0]["driver"], "nvidia")
+        self.assertNotIn("devices", base)
+        self.assertNotIn("deploy", gpu)
+        self.assertNotIn("gpus", gpu)
+        [device] = gpu["devices"]
+        if isinstance(device, dict):
+            self.assertEqual(device["target"], device["source"])
+            device = device["source"]
+        self.assertEqual(device, "nvidia.com/gpu=0")
 
     def test_gpu_idle_override_zero_is_preserved_and_invalid_values_fail(self):
         from scripts import docker_instance_tools as helpers

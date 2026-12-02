@@ -363,6 +363,56 @@ class UnifiedDeploymentTests(unittest.TestCase):
             self.assertEqual(legacy.main(["--project", "conf-a", "--dry-run"]), 0)
         main.assert_called_once_with(["update", "--project", "conf-a", "--dry-run"])
 
+    def standalone_cuda(self):
+        env = self.write("runtime/comparison-slave/worker.env",
+                         "CFM_SLAVE_PROJECT_NAME=standalone-gpu\nCFM_DEPLOY_WORKER_BACKEND=cuda\n"
+                         "CFM_COMPARISON_NETWORK=compute-test\nCFM_SLAVE_BIND_HOST=127.0.0.1\n"
+                         "CFM_SLAVE_PORT=8091\nCFM_SLAVE_MEMORY_LIMIT=8g\nCFM_RAPIDOCR_THREADS=4\n"
+                         "CFM_SLAVE_MODEL_DIR=./runtime/rapidocr-models\n"
+                         "CFM_SLAVE_CLIENTS_SOURCE=./runtime/comparison-slave/clients.json\n"
+                         "CFM_SLAVE_GPU_DEVICE=0\n")
+        clients = self.write("runtime/comparison-slave/clients.json", json.dumps({"conf-a": "a" * 40}))
+        self.worker_inspect.return_value = [{
+            "Config": {"Labels": {
+                "com.docker.compose.project": "standalone-gpu",
+                "com.docker.compose.project.working_dir": str(self.root),
+                "com.docker.compose.service": "comparison-slave",
+            }, "Env": ["CFM_OCR_BACKEND=cuda"]},
+            "HostConfig": {"PortBindings": {"8091/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8091"}]}},
+            "Mounts": [
+                {"Source": str(clients), "Destination": "/run/secrets/clients.json"},
+                {"Type": "volume", "Name": "standalone-gpu_worker_data", "Destination": "/worker-data"},
+            ],
+        }]
+        return env, clients
+
+    def test_unscoped_update_recovers_owned_standalone_gpu_without_changed_config_or_tokens(self):
+        from scripts import update_docker_instances as cli
+
+        env, clients = self.standalone_cuda()
+        before = env.read_bytes(), clients.read_bytes()
+        self.status.return_value = "not_ready"
+        self.prepare_update_mocks([])
+        self.assertEqual(cli.main(["--dry-run", "--offline"]), 0)
+        self.launch.assert_not_called()
+        self.status.assert_not_called()
+        self.assertEqual(cli.main(["--offline"]), 0)
+        self.launch.assert_called_once_with(env, gpu=True, wait_seconds=240)
+        self.assertEqual((env.read_bytes(), clients.read_bytes()), before)
+        self.apply.assert_not_called()
+        self.network.assert_not_called()
+
+    def test_standalone_gpu_is_not_created_or_updated_as_a_conference_side_effect(self):
+        self.standalone_cuda()
+        self.prepare_update_mocks([])
+        self.assertEqual(deploy.main(["update", "--project", "conf-a", "--dry-run"]), 0)
+        self.assertEqual(deploy.main(["update", "--create-missing", "--dry-run"]), 0)
+        self.worker_inspect.assert_not_called()
+        self.worker_inspect.return_value = []
+        self.assertEqual(deploy.main(["update", "--dry-run"]), 1)
+        self.assertIn("no existing container", self.errors.getvalue())
+        self.launch.assert_not_called()
+
     def test_bulk_update_prepares_one_worker_with_distinct_client_tokens(self):
         plans = [self.existing_plan(name, str(9001 + i)) for i, name in enumerate(("conf-a", "conf-b", "conf-c"))]
         planner = self.prepare_update_mocks(plans)

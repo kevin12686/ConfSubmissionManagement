@@ -105,7 +105,7 @@ Do not replace it with the example. New-host custom setup may use
 | `CFM_RAPIDOCR_PAGES` | CPU 2 / GPU 4; 1-8 | Concurrent OCR pages; embedded/native CPU defaults to 1 |
 | `CFM_RAPIDOCR_DET_MODEL` / `CFM_RAPIDOCR_REC_MODEL` | `small`; `small` or `medium` | Independently selected, checksum-pinned models |
 | `CFM_RAPIDOCR_TIMEOUT` | 300; 30-3600 seconds | OCR pair wall budget |
-| `CFM_SLAVE_GPU_DEVICE` | `0` | Host NVIDIA index or UUID; container uses device 0 |
+| `CFM_SLAVE_GPU_DEVICE` | `0` | Host CDI device index or GPU UUID from `nvidia-ctk cdi list`, without the `nvidia.com/gpu=` prefix; no env change is needed for existing index/UUID values |
 | `CFM_GPU_MODEL_IDLE_SECONDS` | 1800; 0 or 1-86400 | GPU weights unload after idle inference; 0 disables residency |
 
 GPU residency shares model sessions only, not paper data or namespace caches.

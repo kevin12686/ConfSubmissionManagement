@@ -9,7 +9,7 @@ For non-Docker startup see [Native setup](developer_guide.md#native-setup).
 | Host | Required |
 | --- | --- |
 | CFM / CPU | Git, Python 3, Docker Engine/Desktop with Compose v2 |
-| GPU | Same, plus NVIDIA driver and Container Toolkit working with Docker |
+| GPU | Linux Docker with native CDI enabled (on by default in Engine 28.3+), Compose with CDI device support, NVIDIA driver and Container Toolkit with a valid CDI device |
 | First setup | Internet for images/models; user can run Docker |
 | Access | Trusted network or protected gateway; CFM has no editor login |
 
@@ -57,6 +57,8 @@ For LAN/tunnel browser access, set the existing env's `SMS_BIND_HOST` and
 On the **GPU host**:
 
 ```bash
+nvidia-ctk cdi list
+
 PROJECT=sms-conf-dsa
 BIND=127.0.0.1
 ENDPOINT=https://gpu.example.com
@@ -74,6 +76,12 @@ python3 scripts/deploy.py worker --init --gpu \
 | `--endpoint` | CFM-reachable origin, HTTPS hostname or `http://LAN-IP:8091`; never `0.0.0.0` |
 | `--init` | First setup only; refuses existing identity/data |
 | `--gpu` | Select CUDA; stored for later updates |
+
+The GPU overlay uses one native CDI device. The default is `nvidia.com/gpu=0`;
+keep your existing `CFM_SLAVE_GPU_DEVICE` index or GPU UUID. With NVIDIA Container
+Toolkit 1.18+ the CDI spec is normally generated automatically. If the expected
+device is not listed, fix CDI before deployment; the updater will not fall back
+to the legacy GPU hook. See [NVIDIA CDI setup](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/cdi-support.html).
 
 ### Connect Each Conference
 
@@ -154,9 +162,19 @@ On the **GPU host**:
 
 ```bash
 git pull --ff-only
-python3 scripts/deploy.py worker --dry-run
-python3 scripts/deploy.py worker
+python3 scripts/update_docker_instances.py --dry-run
+python3 scripts/update_docker_instances.py
 ```
+
+This selects an existing standalone CUDA worker if the checkout has the default
+`worker.env` and no conference plans. For a custom env, a removed worker container,
+or a checkout that also manages conferences, use `python3 scripts/deploy.py worker`
+with `--env-file <path>` when needed. The first CDI update preflights CUDA and the
+approved models, then recreates only that worker; it reuses the existing volume,
+endpoint and token. A plain restart does not apply the new device configuration.
+The CDI change does not require CFM re-enrollment or a compute protocol update.
+Comparisons saved under an earlier GPU runtime may need to be rebuilt. This
+does not change the paper files, reviews or publication selection.
 
 On the **CFM host**:
 
@@ -177,7 +195,7 @@ python3 scripts/update_docker_instances.py
 | `--dry-run` | Planning only, not build/live API/runtime validation |
 
 Missing worker env/auth means **restore original files**, not `--init`.
-The CFM updater handles its managed local CPU worker, not a remote host.
+Run the GPU update on the GPU host; the CFM host does not update a remote worker.
 Never use `docker compose down -v` to update.
 
 ## 4. Verify

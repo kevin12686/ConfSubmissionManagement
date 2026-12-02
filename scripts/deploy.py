@@ -314,7 +314,7 @@ def inspect_worker_containers(env):
     return containers
 
 
-def validate_worker_identity(env, *, initialize=False):
+def validate_worker_identity(env, *, initialize=False, require_existing=False):
     """No models, credentials, audit directories or containers are created here."""
     path = configured_path(env, "CFM_SLAVE_CLIENTS_SOURCE")
     marker_path = env.path.parent / "deployed.json"
@@ -337,6 +337,8 @@ def validate_worker_identity(env, *, initialize=False):
             raise DeployError("Worker project/backend differs from its saved deployment identity; update cannot rename or switch it.")
     containers = inspect_worker_containers(env)
     same_project = [c for c in containers if (c.get("Config", {}).get("Labels", {}) or {}).get("com.docker.compose.project") == env.get("CFM_SLAVE_PROJECT_NAME")]
+    if require_existing and not same_project:
+        raise DeployError("The configured standalone worker has no existing container. Use the explicit worker update command to recover it.")
     if not initialize and len(same_project) > 1:
         raise DeployError("Multiple containers use this worker project, including stopped containers; resolve ownership before update.")
     for container in containers:
@@ -743,6 +745,11 @@ def prepare_update_deployment(args):
     prepared, worker, additions = {}, None, {}
     new_clients = set()
     active = []
+    if not plans and not args.project and not args.create_missing:
+        path = ROOT / "runtime/comparison-slave/worker.env"
+        if EnvFile(path).get("CFM_DEPLOY_WORKER_BACKEND") == "cuda":
+            worker = worker_env(path)
+            validate_worker_identity(worker, require_existing=True)
     for plan in plans:
         if plan["action"] == "create" and not args.create_missing:
             continue
@@ -784,6 +791,9 @@ def prepare_update_deployment(args):
 
 def update(args, setup):
     plans, prepared, worker, additions, active, new_clients = setup
+    if not plans and worker:
+        ensure_worker(worker, {}, offline=args.offline, dry_run=args.dry_run)
+        return
     # Re-evaluate filled defaults through Compose, retaining every data/port
     # guard before any worker or conference configuration is committed.
     with ExitStack() as staging, updater.compose_file_precedence():

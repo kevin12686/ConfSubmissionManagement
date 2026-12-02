@@ -9,6 +9,19 @@ have been removed. Older records remain in Git history; release changes remain
 in [Changelog](../CHANGELOG.md). The following preserves the relevant baseline
 and known limits without presenting old runtimes as the current configuration.
 
+## Native GPU Device Injection: 1.31.11
+
+- On an isolated project on the GPU host (Docker Engine 29.1, systemd cgroups,
+  NVIDIA Toolkit 1.20), a live memory-limit update made the legacy GPU
+  reservation lose device access. Native CDI retained access after the same
+  operation, and CUDA OCR continued without restarting the container.
+- The normal instance updater migrated the isolated standalone worker, retaining
+  its env, clients, and volume identity. Exact OCR results and render hashes
+  matched across the migration and subsequent resource updates. A stale saved
+  compute result was rebuilt under the new runtime rather than reused.
+- No host-wide systemd reload was performed. The deployed worker's container
+  identity, start time and restart count were unchanged.
+
 ## One-Time GPU Comparison: 1.31.9
 
 | Scope | Recorded outcome |

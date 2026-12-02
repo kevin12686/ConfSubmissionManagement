@@ -56,6 +56,7 @@ Use [Deployment](deployment.md) for commands and
 | Ready/cuda health | Worker runtime is validated; it does not certify PDFs or guarantee job duration |
 | Busy | Service has work; do not force another copy elsewhere |
 | Not ready / preflight pending | Wait/check the reported runtime category; do not treat as auth success plus usable compute |
+| Host GPU works, but the worker container reports `Failed to initialize NVML: Unknown Error` and `configuration_unavailable` after a systemd reload | Legacy GPU injection can lose device access while HTTP still answers. Update to native CDI via the worker update in [Deployment](deployment.md#3-update); keep the env, tokens and volume. Confirm the device is listed by `nvidia-ctk cdi list`. |
 | GPU models unloaded, service Ready | Expected idle state; a new inference reloads weights |
 | Local fallback confirmation | Remote is configured but new work would use local CPU; you can repair remote instead |
 | One-time GPU busy/unavailable before acceptance | No work was queued. Recheck the remote worker or confirm Local CPU without reselecting the draft. |

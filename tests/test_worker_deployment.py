@@ -92,6 +92,29 @@ class WorkerDeploymentTests(unittest.TestCase):
         self.assertIn("Worker runtime: version 1.31.1", self.output.getvalue())
         self.assertGreater(next(i for i, (cmd, _) in enumerate(self.commands) if "--status" in cmd), start)
 
+    def test_gpu_config_rejects_legacy_or_ambiguous_device_requests(self):
+        service = self.config["services"]["comparison-slave"]
+        service["environment"]["CFM_OCR_BACKEND"] = "cuda"
+        uuid = "GPU-8e90ba31-8520-4675-a1d1-4a8b87ffa739"
+        cdi = f"nvidia.com/gpu={uuid}"
+        for device in (cdi, {"source": cdi, "target": cdi, "permissions": "rwm"}):
+            service["devices"] = [device]
+            self.assertEqual(deployment.validate_config(self.config, gpu=True), "isolated-worker")
+        for override in (
+            {"devices": []},
+            {"devices": ["nvidia.com/gpu=all"]},
+            {"devices": ["nvidia.com/gpu=0", "nvidia.com/gpu=1"]},
+            {"devices": ["/dev/nvidia0:/dev/nvidia0"]},
+            {"devices": [{"source": cdi, "target": "/dev/nvidia0", "permissions": "rwm"}]},
+            {"gpus": "all"},
+            {"deploy": {"resources": {"reservations": {"devices": [{"driver": "nvidia"}]}}}},
+        ):
+            with self.subTest(override=override):
+                config = copy.deepcopy(self.config)
+                config["services"]["comparison-slave"].update(override)
+                with self.assertRaisesRegex(deployment.DeploymentError, "native NVIDIA CDI"):
+                    deployment.validate_config(config, gpu=True)
+
     def test_optional_status_failure_does_not_undo_healthy_cutover(self):
         self.fail_stage = "--status"
         self.assertEqual(self.engine(), 0)
@@ -99,7 +122,9 @@ class WorkerDeploymentTests(unittest.TestCase):
         self.assertIn("could not be retrieved", self.output.getvalue())
 
     def test_gpu_is_only_enabled_explicitly(self):
-        self.config["services"]["comparison-slave"]["environment"]["CFM_OCR_BACKEND"] = "cuda"
+        service = self.config["services"]["comparison-slave"]
+        service["environment"]["CFM_OCR_BACKEND"] = "cuda"
+        service["devices"] = ["nvidia.com/gpu=0"]
         self.assertEqual(self.engine(), 1)
         self.assertFalse(any("build" in cmd for cmd, _ in self.commands))
         self.commands.clear()

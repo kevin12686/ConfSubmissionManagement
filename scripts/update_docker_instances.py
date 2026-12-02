@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Update conferences and local compute prerequisites through one workflow."""
+"""Update conferences or an existing standalone CUDA worker on this host."""
 from pathlib import Path
 import sys
 

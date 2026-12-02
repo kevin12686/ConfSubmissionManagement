@@ -13,6 +13,15 @@
 This file records user-visible releases. Detailed implementation history remains
 available in Git.
 
+## 1.31.11 - Unreleased
+
+- Use native NVIDIA CDI for standalone GPU workers to avoid the legacy GPU
+  hook's loss of device access on systemd/cgroup updates. Preserve the configured
+  GPU index/UUID, worker identity, tokens and volume.
+- Let the normal instance updater apply the change on a standalone GPU host;
+  preflight checks CUDA before replacing the worker. OCR and publication rules
+  are unchanged.
+
 ## 1.31.10 - Unreleased
 
 - Show **Possible detached accent** below Extracted Authors and beside affected
