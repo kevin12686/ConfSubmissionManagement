@@ -176,6 +176,19 @@ The CDI change does not require CFM re-enrollment or a compute protocol update.
 Comparisons saved under an earlier GPU runtime may need to be rebuilt. This
 does not change the paper files, reviews or publication selection.
 
+**After a host driver update**, finish the planned reboot and check `nvidia-smi`
+on the GPU host. Verify the NVIDIA CDI refresh succeeded; if not, repair it
+before rerunning the updater. See [GPU host upgrade recovery](troubleshooting.md#gpu-host-upgrade-recovery).
+
+On GPU updates, the updater checks the local Linux host driver when it can
+identify the Docker daemon as local. It also checks the selected CDI device and
+loads CUDA OCR models in an isolated container using the existing worker image
+**before building**. This probe has no network, credentials or worker data volume.
+If no local reference image exists (for example, a first install), the container
+probe is deferred to the candidate check. The new image must still pass its own
+preflight before cutover. The updater does not reboot the host, refresh system
+services or modify drivers.
+
 On the **CFM host**:
 
 ```bash

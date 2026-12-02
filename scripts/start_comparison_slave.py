@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Build, preflight, then start/update only the standalone comparison worker."""
 
+import csv
+import io
 import json
 import os
 from pathlib import Path
@@ -15,6 +17,27 @@ import uuid
 ROOT = Path(__file__).resolve().parent.parent
 SERVICE = "comparison-slave"
 MAX_CONFIG_BYTES = 2 * 1024 * 1024
+MAX_DIAGNOSTIC_BYTES = 64 * 1024
+GPU_RUNTIME_PROBE = """
+import subprocess
+
+try:
+    subprocess.run(["nvidia-smi", "-L"], check=True, timeout=10)
+except (OSError, subprocess.SubprocessError):
+    raise SystemExit("CFM_GPU_CHECK:nvml")
+
+from submissions.services.rapidocr_comparison.runtime import build_recognizer, validate_models
+
+try:
+    validate_models()
+except (OSError, ValueError):
+    raise SystemExit("CFM_GPU_CHECK:models")
+
+try:
+    build_recognizer()
+except Exception:
+    raise SystemExit("CFM_GPU_CHECK:cuda")
+"""
 
 
 class DeploymentError(RuntimeError):
@@ -33,13 +56,18 @@ def compose_environment():
             and key not in {"CFM_COMPARISON_NETWORK", "CFM_GPU_MODEL_IDLE_SECONDS"}}
 
 
-def run(command, *, environment, timeout, capture=False):
+def run(command, *, environment, timeout, capture=False, diagnose=None):
     try:
         with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
             result = subprocess.run(command, cwd=ROOT, env=environment, timeout=timeout,
                                     stdout=output if capture else None, stderr=errors, check=False)
             if result.returncode:
                 # Compose diagnostics can echo interpolated configuration values.
+                if diagnose:
+                    for stream in (output, errors):
+                        stream.seek(0)
+                    detail = b"\n".join(stream.read(MAX_DIAGNOSTIC_BYTES) for stream in (output, errors))
+                    raise DeploymentError(diagnose(detail.decode("utf-8", errors="replace")))
                 raise DeploymentError(f"Docker command failed with exit status {result.returncode}; inspect Docker diagnostics without exposing secrets.")
             if not capture:
                 return ""
@@ -50,6 +78,20 @@ def run(command, *, environment, timeout, capture=False):
             return data.decode("utf-8")
     except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
         raise DeploymentError(f"Docker command could not complete ({type(exc).__name__}).") from exc
+
+
+def gpu_device(service):
+    devices = service.get("devices", [])
+    device = devices[0] if isinstance(devices, list) and len(devices) == 1 else None
+    if isinstance(device, dict):
+        # Compose also serializes devices as normalized source/target mappings.
+        source = device.get("source")
+        device = source if device.get("target") == source and device.get("permissions", "rwm") == "rwm" else None
+    reservations = (service.get("deploy") or {}).get("resources", {}).get("reservations", {})
+    if (not isinstance(device, str) or not re.fullmatch(r"nvidia\.com/gpu=(?:[0-9]+|GPU-[a-fA-F0-9-]+)", device)
+            or service.get("gpus") or reservations.get("devices")):
+        raise DeploymentError("GPU worker requires one native NVIDIA CDI device. Set CFM_SLAVE_GPU_DEVICE to its index or GPU UUID from nvidia-ctk cdi list; do not mix CDI and GPU reservations.")
+    return device
 
 
 def validate_config(config, *, gpu):
@@ -63,16 +105,7 @@ def validate_config(config, *, gpu):
     if backend != ("cuda" if gpu else "cpu"):
         raise DeploymentError("Worker backend does not match the explicit CPU/GPU selection.")
     if gpu:
-        devices = service.get("devices", [])
-        device = devices[0] if isinstance(devices, list) and len(devices) == 1 else None
-        if isinstance(device, dict):
-            # Compose also serializes devices as normalized source/target mappings.
-            source = device.get("source")
-            device = source if device.get("target") == source and device.get("permissions", "rwm") == "rwm" else None
-        reservations = service.get("deploy", {}).get("resources", {}).get("reservations", {})
-        if (not isinstance(device, str) or not re.fullmatch(r"nvidia\.com/gpu=(?:[0-9]+|GPU-[a-fA-F0-9-]+)", device)
-                or service.get("gpus") or reservations.get("devices")):
-            raise DeploymentError("GPU worker requires one native NVIDIA CDI device. Set CFM_SLAVE_GPU_DEVICE to its index or GPU UUID from nvidia-ctk cdi list; do not mix CDI and GPU reservations.")
+        gpu_device(service)
     if not service.get("healthcheck", {}).get("test") or service["healthcheck"].get("disable"):
         raise DeploymentError("Worker deployment requires its readiness healthcheck.")
     source = config.get("secrets", {}).get("clients", {}).get("file", "")
@@ -127,6 +160,100 @@ def model_options(config):
     return options
 
 
+def gpu_diagnostic(detail, *, otherwise):
+    """Translate bounded diagnostics to fixed messages; never echo Docker output."""
+    text = detail.lower()
+    if "driver/library version mismatch" in text or "nvrm: api mismatch" in text:
+        return ("NVIDIA driver/library version mismatch on the Docker host. Finish the pending driver upgrade "
+                "with a planned reboot; verify nvidia-smi, then retry.")
+    if ("nvidia" in text and "no such file or directory" in text
+            and ("mount request" in text or "error mounting" in text)):
+        return ("NVIDIA CDI references a missing host mount (driver library or persistence socket). "
+                "Verify host nvidia-smi, then regenerate CDI via nvidia-cdi-refresh.service and retry.")
+    if "unresolvable cdi" in text or "failed to inject cdi" in text or "cdi is not enabled" in text:
+        return ("Docker could not resolve the selected NVIDIA CDI device. Check native CDI support, "
+                "nvidia-ctk cdi list, and CFM_SLAVE_GPU_DEVICE.")
+    if "cfm_gpu_check:models" in text:
+        return "The GPU probe could not read or verify the selected OCR models. Check the read-only model mount and pinned checksums."
+    if "cfm_gpu_check:cuda" in text:
+        return "The GPU device was visible, but CUDA OCR sessions could not initialize. Check the CUDA/provider dependencies and worker resource settings."
+    if "cfm_gpu_check:nvml" in text or "failed to initialize nvml" in text:
+        return "The NVIDIA GPU is not usable in the CDI container. Check host nvidia-smi and the selected device's CDI configuration."
+    return otherwise
+
+
+def verify_host_driver(environment):
+    # Never run a local NVML check against an SSH/TCP Docker daemon or a VM.
+    if not sys.platform.startswith("linux"):
+        return
+    endpoint = environment.get("DOCKER_HOST") if not environment.get("DOCKER_CONTEXT") else None
+    if not endpoint:
+        endpoint = run(["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
+                       environment=environment, timeout=10, capture=True).strip()
+    if not endpoint.startswith("unix://"):
+        return
+    # A Unix socket alone does not prove we are on the server (e.g. Desktop).
+    host = run(["docker", "info", "--format", "{{.Name}}"], environment=environment, timeout=10, capture=True)
+    if host.strip() != os.uname().nodename:
+        return
+    try:
+        run(["nvidia-smi", "-L"], environment=environment, timeout=10, capture=True,
+            diagnose=lambda detail: gpu_diagnostic(detail, otherwise="Host NVIDIA GPU check failed. Run nvidia-smi on the Docker host before deploying."))
+    except DeploymentError as exc:
+        if isinstance(exc.__cause__, FileNotFoundError):
+            raise DeploymentError("nvidia-smi is missing on the Docker host. Install the matching NVIDIA driver utilities before deploying.") from None
+        raise
+
+
+def probe_container(command, name, *, environment, diagnose=None, capture=False):
+    try:
+        return run(command, environment=environment, timeout=120, diagnose=diagnose, capture=capture)
+    except (DeploymentError, KeyboardInterrupt):
+        # A cancelled CLI does not necessarily remove its named one-off container.
+        try:
+            run(["docker", "rm", "--force", name], environment=environment, timeout=15, capture=True)
+        except DeploymentError:
+            pass
+        raise
+
+
+def verify_gpu_before_build(service, project, *, environment):
+    verify_host_driver(environment)
+    ids = run(["docker", "ps", "-aq", "--no-trunc", "--filter", f"label=com.docker.compose.project={project}",
+               "--filter", f"label=com.docker.compose.service={SERVICE}"],
+              environment=environment, timeout=30, capture=True).split()
+    if len(ids) > 1 or any(not re.fullmatch(r"[0-9a-f]{64}", value) for value in ids):
+        raise DeploymentError("Cannot identify a unique existing GPU worker for the pre-build probe.")
+    if ids:
+        reference = ["docker", "container", "inspect", "--format", "{{.Image}}", ids[0]]
+    else:
+        reference = ["docker", "image", "ls", "--quiet", "--no-trunc", "--filter", f"reference={service['image']}"]
+    image = run(reference, environment=environment, timeout=30, capture=True).strip()
+    if not ids and not image:
+        print("No local GPU worker image exists yet. The CUDA/container probe will validate the first candidate after build.")
+        return
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
+        raise DeploymentError("Could not identify an immutable GPU worker image for the pre-build probe.")
+    model_mount = next(m for m in service["volumes"] if m["target"] == "/opt/rapidocr-models")
+    fields = io.StringIO()
+    csv.writer(fields, lineterminator="").writerow((
+        "type=bind", f"source={model_mount['source']}", "target=/opt/rapidocr-models", "readonly",
+    ))
+    name = "cfm-gpu-host-probe-" + uuid.uuid4().hex
+    command = ["docker", "run", "--rm", "--pull", "never", "--name", name, "--network", "none",
+               "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev", "--device", gpu_device(service),
+               "--mount", fields.getvalue(), "--entrypoint", "python"]
+    for option, key in (("--memory", "mem_limit"), ("--memory-swap", "memswap_limit"), ("--pids-limit", "pids_limit")):
+        if key in service:
+            command.extend((option, str(service[key])))
+    for key, value in service["environment"].items():
+        if key.startswith("CFM_RAPIDOCR_") or key == "CFM_OCR_BACKEND":
+            command.extend(("--env", f"{key}={value}"))
+    command += [image, "-B", "-c", GPU_RUNTIME_PROBE]
+    probe_container(command, name, environment=environment, capture=True,
+                    diagnose=lambda detail: gpu_diagnostic(detail, otherwise="The isolated NVIDIA CDI/CUDA probe could not start or complete. Check Docker native CDI and the worker's model/runtime prerequisites."))
+
+
 def deploy(env_file, *, gpu=False, dry_run=False, wait_seconds=240):
     config, base, environment = configuration(env_file, gpu=gpu)
     model_options(config)
@@ -149,20 +276,23 @@ def deploy(env_file, *, gpu=False, dry_run=False, wait_seconds=240):
             print(shlex.join(command))
         print("Dry run: no image build, runtime probe, container start or service change performed.")
         return
+    if gpu:
+        print("Checking Docker host NVIDIA driver, native CDI and CUDA models before build...")
+        try:
+            verify_gpu_before_build(config["services"][SERVICE], project, environment=environment)
+        except DeploymentError:
+            print("GPU pre-build check failed; no candidate was built or worker recreated.", file=sys.stderr)
+            raise
     print("Building candidate worker image...")
     run(build, environment=environment, timeout=1800)
     print("Validating private clients and actual model/provider sessions in disposable storage...")
+    diagnose = None
+    if gpu:
+        diagnose = lambda detail: gpu_diagnostic(detail, otherwise="The candidate GPU worker failed runtime validation. Check CUDA/provider dependencies, approved models and private client configuration.")
     try:
-        run(check, environment=environment, timeout=120)
+        probe_container(check, probe, environment=environment, diagnose=diagnose, capture=gpu)
     except DeploymentError:
-        # Killing a Compose CLI does not necessarily kill its one-off container.
-        try:
-            run(["docker", "rm", "--force", probe], environment=environment, timeout=15, capture=True)
-        except DeploymentError:
-            pass
         print("Worker preflight failed; the existing worker was not stopped or recreated.", file=sys.stderr)
-        if gpu:
-            print("Check native Docker CDI and the selected device with nvidia-ctk cdi list, then check CUDA and model prerequisites.", file=sys.stderr)
         raise
     print("Preflight passed; starting worker and waiting for readiness...")
     try:

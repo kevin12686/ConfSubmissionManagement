@@ -57,6 +57,8 @@ Use [Deployment](deployment.md) for commands and
 | Busy | Service has work; do not force another copy elsewhere |
 | Not ready / preflight pending | Wait/check the reported runtime category; do not treat as auth success plus usable compute |
 | Host GPU works, but the worker container reports `Failed to initialize NVML: Unknown Error` and `configuration_unavailable` after a systemd reload | Legacy GPU injection can lose device access while HTTP still answers. Update to native CDI via the worker update in [Deployment](deployment.md#3-update); keep the env, tokens and volume. Confirm the device is listed by `nvidia-ctk cdi list`. |
+| NVIDIA driver/library version mismatch | The host driver is inconsistent or still needs its planned reboot after an upgrade. Do not retry the build until host `nvidia-smi` works. |
+| NVIDIA CDI references a missing host mount | A CDI entry can be listed even with stale driver or socket paths. Check host `nvidia-smi`, then repair the NVIDIA refresh service. |
 | GPU models unloaded, service Ready | Expected idle state; a new inference reloads weights |
 | Local fallback confirmation | Remote is configured but new work would use local CPU; you can repair remote instead |
 | One-time GPU busy/unavailable before acceptance | No work was queued. Recheck the remote worker or confirm Local CPU without reselecting the draft. |
@@ -65,6 +67,23 @@ Use [Deployment](deployment.md) for commands and
 CFM uses the shared application User-Agent. Optional custom headers must be
 valid one-line JSON in each conference env. They supplement, not replace,
 `Authorization`. Do not paste token/env/inspect output into support logs.
+
+### GPU Host Upgrade Recovery
+
+1. Schedule NVIDIA driver updates and the reboot in the same maintenance
+   window. Keep unrelated security updates enabled. A container restart cannot
+   load a different host kernel driver.
+2. On the GPU host, confirm `nvidia-smi` works after reboot. If it does not,
+   fix the host driver before touching the worker. See
+   [Ubuntu driver upgrades](https://ubuntu.com/project/docs/SRU/reference/exception-NVidia-Updates/#driver-upgrades).
+3. Check `systemctl status nvidia-cdi-refresh.path nvidia-cdi-refresh.service`
+   and `nvidia-ctk cdi list`. If CDI refresh failed or its spec is stale after
+   the driver is healthy, restart the packaged refresh service during
+   maintenance and check its logs. Do not hand-edit the generated spec. See
+   [NVIDIA CDI refresh](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/cdi-support.html#troubleshooting-cdi-specification-generation-and-resolution).
+4. Rerun the existing [worker update](deployment.md#3-update). It tests the
+   actual CDI container and CUDA sessions; listing a CDI device alone is not
+   proof that it works. No new env file, token or volume is needed.
 
 ## Imports And Record Edits
 

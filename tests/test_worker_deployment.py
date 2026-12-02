@@ -37,6 +37,8 @@ class WorkerDeploymentTests(unittest.TestCase):
             "secrets": {"clients": {"file": str(self.clients)}},
         }
         self.commands = []
+        self.container_id = "1" * 64
+        self.image = "sha256:" + "2" * 64
         self.fail_stage = None
         self.owned_services = "comparison-slave\n"
         self.output = io.StringIO()
@@ -44,13 +46,18 @@ class WorkerDeploymentTests(unittest.TestCase):
         self.enterContext(redirect_stdout(self.output))
         self.enterContext(redirect_stderr(self.errors))
         self.runner = self.enterContext(patch.object(deployment, "run", side_effect=self.fake_run))
+        self.host_driver = self.enterContext(patch.object(deployment, "verify_host_driver"))
 
     def fake_run(self, command, **kwargs):
         self.commands.append((command, kwargs))
         if "config" in command:
             return json.dumps(self.config)
         if command[:2] == ["docker", "ps"]:
+            if "-aq" in command:
+                return self.container_id if self.owned_services else ""
             return self.owned_services
+        if command[:3] == ["docker", "container", "inspect"]:
+            return self.image
         if "--status" in command:
             if self.fail_stage == "--status":
                 raise deployment.DeploymentError("unavailable")
@@ -131,6 +138,82 @@ class WorkerDeploymentTests(unittest.TestCase):
         self.assertEqual(self.engine(gpu=True), 0)
         compose_commands = [cmd for cmd, _ in self.commands if cmd[:2] == ["docker", "compose"]]
         self.assertTrue(all(str(deployment.ROOT / "compose.comparison-slave.gpu.yml") in cmd for cmd in compose_commands))
+
+    def configure_gpu(self):
+        service = self.config["services"]["comparison-slave"]
+        service["environment"]["CFM_OCR_BACKEND"] = "cuda"
+        service["devices"] = ["nvidia.com/gpu=0"]
+        service["image"] = "cfm-comparison-slave:gpu"
+        service.update(mem_limit="8589934592", memswap_limit="8589934592", pids_limit=256)
+
+    def test_gpu_prebuild_failure_and_recovery_never_cut_over_without_both_probes(self):
+        self.configure_gpu()
+        self.host_driver.side_effect = deployment.DeploymentError("NVIDIA driver/library version mismatch")
+        self.assertEqual(self.engine(gpu=True), 1)
+        self.assertFalse(any("build" in cmd or "up" in cmd or cmd[:2] == ["docker", "run"] for cmd, _ in self.commands))
+        self.host_driver.side_effect = None
+
+        for failure, category in (
+            ("OCI runtime create failed: failed to fulfil mount request: open /run/nvidia-persistenced/socket: no such file or directory",
+             "missing host mount"),
+            ("CFM_GPU_CHECK:models", "verify the selected OCR models"),
+            ("CFM_GPU_CHECK:cuda", "CUDA OCR sessions could not initialize"),
+            ("CFM_GPU_CHECK:nvml", "not usable in the CDI container"),
+        ):
+            with self.subTest(failure=failure):
+                self.commands.clear()
+
+                def fail_probe(command, **options):
+                    result = self.fake_run(command, **options)
+                    if command[:2] == ["docker", "run"]:
+                        raise deployment.DeploymentError(options["diagnose"](failure))
+                    return result
+
+                self.runner.side_effect = fail_probe
+                self.assertEqual(self.engine(gpu=True), 1)
+                self.assertIn(category, self.errors.getvalue())
+                self.assertFalse(any("build" in cmd or "up" in cmd for cmd, _ in self.commands))
+                probe, cleanup = [cmd for cmd, _ in self.commands if cmd[:2] in (["docker", "run"], ["docker", "rm"])]
+                self.assertEqual(cleanup[-1], probe[probe.index("--name") + 1])
+
+        self.runner.side_effect = self.fake_run
+        self.commands.clear()
+        self.fail_stage = "--preflight"
+        self.assertEqual(self.engine(gpu=True), 1)
+        self.assertTrue(any("build" in cmd for cmd, _ in self.commands))
+        self.assertFalse(any("up" in cmd for cmd, _ in self.commands))
+        self.fail_stage = None
+        self.commands.clear()
+        self.assertEqual(self.engine(gpu=True), 0)
+        commands = [command for command, _ in self.commands]
+        before = next(i for i, command in enumerate(commands) if command[:2] == ["docker", "run"])
+        build, candidate, cutover = (next(i for i, command in enumerate(commands) if stage in command)
+                                     for stage in ("build", "--preflight", "up"))
+        self.assertLess(before, build)
+        self.assertLess(build, candidate)
+        self.assertLess(candidate, cutover)
+        command = commands[before]
+        self.assertIn(self.image, command)
+        self.assertEqual(command[command.index("--pull") + 1], "never")
+        self.assertEqual(command[command.index("--network") + 1], "none")
+        self.assertEqual(command[command.index("--device") + 1], "nvidia.com/gpu=0")
+        self.assertEqual(command[command.index("--pids-limit") + 1], "256")
+        self.assertIn("target=/opt/rapidocr-models,readonly", command[command.index("--mount") + 1])
+        self.assertEqual(command.count("--mount"), 1)
+        self.assertNotIn("clients.json", " ".join(command))
+        self.assertNotIn("/worker-data", " ".join(command))
+
+    def test_gpu_first_setup_defers_image_check_but_dry_run_never_contacts_gpu(self):
+        self.configure_gpu()
+        self.owned_services = ""
+        self.assertEqual(self.engine(gpu=True, dry_run=True), 0)
+        self.host_driver.assert_not_called()
+        self.commands.clear()
+        self.assertEqual(self.engine(gpu=True), 0)
+        self.host_driver.assert_called_once()
+        self.assertTrue(any(cmd[:3] == ["docker", "image", "ls"] for cmd, _ in self.commands))
+        self.assertFalse(any(cmd[:2] == ["docker", "run"] for cmd, _ in self.commands))
+        self.assertIn("first candidate after build", self.output.getvalue())
 
     def test_dry_run_is_read_only_and_does_not_probe(self):
         self.assertEqual(self.engine(dry_run=True), 0)
@@ -303,6 +386,41 @@ class WorkerCommandBoundaryTests(unittest.TestCase):
             with self.assertRaises(deployment.DeploymentError) as raised:
                 deployment.run(["docker", "compose", "config"], environment={}, timeout=30, capture=True)
         self.assertNotIn("private-secret", str(raised.exception))
+
+    def test_gpu_diagnostics_explain_observed_errors_without_leaking_raw_output(self):
+        for raw, phrase in (
+            (b"Failed to initialize NVML: Driver/library version mismatch", "driver/library version mismatch"),
+            (b"unresolvable CDI devices", "could not resolve"),
+            (b"OCI runtime create failed: failed to fulfil mount request: open /run/nvidia-persistenced/socket: no such file or directory",
+             "missing host mount"),
+            (b"unexpected message", "safe generic failure"),
+        ):
+            def failed(command, **kwargs):
+                kwargs["stderr"].write(raw + b"\nprivate-secret unrelated mount details")
+                return subprocess.CompletedProcess(command, 1)
+
+            with self.subTest(raw=raw), patch.object(deployment.subprocess, "run", side_effect=failed):
+                with self.assertRaisesRegex(deployment.DeploymentError, phrase) as raised:
+                    deployment.run(["docker", "run"], environment={}, timeout=30, capture=True,
+                                   diagnose=lambda text: deployment.gpu_diagnostic(text, otherwise="safe generic failure"))
+                self.assertNotIn("private-secret", str(raised.exception))
+                self.assertNotIn("/run/nvidia-persistenced/socket", str(raised.exception))
+
+    def test_host_probe_checks_only_confirmed_local_linux_daemon(self):
+        with patch.object(deployment.sys, "platform", "linux"), \
+                patch.object(deployment.os, "uname", return_value=Mock(nodename="compute")), \
+                patch.object(deployment, "run", side_effect=["unix:///var/run/docker.sock\n", "compute\n", "GPU"]) as run:
+            deployment.verify_host_driver({"DOCKER_CONTEXT": "local", "DOCKER_HOST": "ssh://different-host"})
+            self.assertEqual(run.call_args.args[0], ["nvidia-smi", "-L"])
+            self.assertEqual(run.call_count, 3)
+        with patch.object(deployment.sys, "platform", "linux"), patch.object(deployment, "run") as run:
+            deployment.verify_host_driver({"DOCKER_HOST": "ssh://compute"})
+            run.assert_not_called()
+        with patch.object(deployment.sys, "platform", "linux"), \
+                patch.object(deployment.os, "uname", return_value=Mock(nodename="compute")), \
+                patch.object(deployment, "run", return_value="different-host\n") as run:
+            deployment.verify_host_driver({"DOCKER_HOST": "unix:///tmp/forwarded.sock"})
+            run.assert_called_once()
 
     def test_config_output_and_command_time_are_bounded(self):
         def oversized(command, **kwargs):

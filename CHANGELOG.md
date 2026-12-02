@@ -13,6 +13,14 @@
 This file records user-visible releases. Detailed implementation history remains
 available in Git.
 
+## 1.31.12 - Unreleased
+
+- Check the Docker host's NVIDIA driver and validate CDI, CUDA sessions and OCR
+  models before a standalone GPU worker update builds an image. Report safe,
+  actionable failure reasons and keep the existing worker on a failed check.
+- Document how to finish a host driver upgrade and verify CDI before updating.
+  CPU execution, the compute protocol and publication rules are unchanged.
+
 ## 1.31.11 - Unreleased
 
 - Use native NVIDIA CDI for standalone GPU workers to avoid the legacy GPU
