@@ -500,7 +500,8 @@ def ensure_worker(env, additions, *, offline=False, dry_run=False, force=False, 
     with file_changes(changes):
         if changed or force or state not in {"ready", "busy"}:
             print(f"{'Initialize' if initialize else 'Update'} worker {env.get('CFM_SLAVE_PROJECT_NAME')}: {env.path}.")
-            slave.deploy(env.path, gpu=env.get("CFM_DEPLOY_WORKER_BACKEND") == "cuda", wait_seconds=wait_seconds)
+            slave.deploy(env.path, gpu=env.get("CFM_DEPLOY_WORKER_BACKEND") == "cuda",
+                         wait_seconds=wait_seconds, initialize=initialize)
             atomic_write(marker_path, (json.dumps(expected_marker, indent=2) + "\n").encode())
         else:
             print("Reusing the existing shared worker; no restart requested.")

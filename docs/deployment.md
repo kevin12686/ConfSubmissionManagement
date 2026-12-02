@@ -182,12 +182,20 @@ before rerunning the updater. See [GPU host upgrade recovery](troubleshooting.md
 
 On GPU updates, the updater checks the local Linux host driver when it can
 identify the Docker daemon as local. It also checks the selected CDI device and
-loads CUDA OCR models in an isolated container using the existing worker image
-**before building**. This probe has no network, credentials or worker data volume.
-If no local reference image exists (for example, a first install), the container
-probe is deferred to the candidate check. The new image must still pass its own
-preflight before cutover. The updater does not reboot the host, refresh system
-services or modify drivers.
+loads CUDA OCR models in an isolated container **before building**. It uses the
+existing worker's image ID when Docker can still resolve it. If Docker confirms
+that ID is missing (or there is no worker container), the updater uses the
+configured local GPU image tag, normally `cfm-comparison-slave:gpu`, resolved to
+an immutable ID. It does not pull an image for the probe or deploy the fallback
+image. Docker inspection errors other than a confirmed missing image stop the
+update.
+
+If neither image is available, an update stops before building and tells you to
+restore a local GPU image. An explicit first-time initialization with no local
+image instead defers the container probe to the first candidate. The probe has
+no network, credentials or worker data volume. The newly built image must pass
+its own preflight before cutover. The updater does not reboot the host, refresh
+system services or modify drivers.
 
 On the **CFM host**:
 

@@ -397,7 +397,7 @@ class UnifiedDeploymentTests(unittest.TestCase):
         self.launch.assert_not_called()
         self.status.assert_not_called()
         self.assertEqual(cli.main(["--offline"]), 0)
-        self.launch.assert_called_once_with(env, gpu=True, wait_seconds=240)
+        self.launch.assert_called_once_with(env, gpu=True, wait_seconds=240, initialize=False)
         self.assertEqual((env.read_bytes(), clients.read_bytes()), before)
         self.apply.assert_not_called()
         self.network.assert_not_called()

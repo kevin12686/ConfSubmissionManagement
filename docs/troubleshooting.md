@@ -85,6 +85,14 @@ valid one-line JSON in each conference env. They supplement, not replace,
    actual CDI container and CUDA sessions; listing a CDI device alone is not
    proof that it works. No new env file, token or volume is needed.
 
+**No local GPU probe image is available:** A running worker can still report an
+image ID that Docker no longer resolves. The updater checks the configured local
+GPU tag before building, but stops if that image is also missing. Check
+`docker image inspect cfm-comparison-slave:gpu --format '{{.Id}}'`. Restore a
+trusted local GPU worker image from your deployment artifacts, then retry the
+update. A reboot will not restore a missing image; do not delete the worker or
+its volume to resolve this.
+
 ## Imports And Record Edits
 
 | Symptom | Action |

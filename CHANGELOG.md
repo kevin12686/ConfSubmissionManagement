@@ -13,6 +13,13 @@
 This file records user-visible releases. Detailed implementation history remains
 available in Git.
 
+## 1.31.13 - Unreleased
+
+- When Docker confirms the existing worker image ID is missing, validate the
+  locally tagged GPU image before building. Stop before build when neither
+  image is available during update. The fallback is probe-only; the newly
+  built image must still pass preflight before replacing the worker.
+
 ## 1.31.12 - Unreleased
 
 - Check the Docker host's NVIDIA driver and validate CDI, CUDA sessions and OCR

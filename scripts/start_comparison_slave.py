@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SERVICE = "comparison-slave"
 MAX_CONFIG_BYTES = 2 * 1024 * 1024
 MAX_DIAGNOSTIC_BYTES = 64 * 1024
+IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 GPU_RUNTIME_PROBE = """
 import subprocess
 
@@ -44,6 +45,10 @@ class DeploymentError(RuntimeError):
     pass
 
 
+class LocalImageNotFound(DeploymentError):
+    """Docker explicitly reported that the requested image does not exist."""
+
+
 class WorkerCutoverStartedError(DeploymentError):
     """A replacement was attempted; retain its credentials/config for recovery."""
 
@@ -67,7 +72,7 @@ def run(command, *, environment, timeout, capture=False, diagnose=None):
                     for stream in (output, errors):
                         stream.seek(0)
                     detail = b"\n".join(stream.read(MAX_DIAGNOSTIC_BYTES) for stream in (output, errors))
-                    raise DeploymentError(diagnose(detail.decode("utf-8", errors="replace")))
+                    raise diagnose(detail.decode("utf-8", errors="replace"))
                 raise DeploymentError(f"Docker command failed with exit status {result.returncode}; inspect Docker diagnostics without exposing secrets.")
             if not capture:
                 return ""
@@ -164,22 +169,22 @@ def gpu_diagnostic(detail, *, otherwise):
     """Translate bounded diagnostics to fixed messages; never echo Docker output."""
     text = detail.lower()
     if "driver/library version mismatch" in text or "nvrm: api mismatch" in text:
-        return ("NVIDIA driver/library version mismatch on the Docker host. Finish the pending driver upgrade "
-                "with a planned reboot; verify nvidia-smi, then retry.")
+        return DeploymentError("NVIDIA driver/library version mismatch on the Docker host. Finish the pending driver upgrade "
+                               "with a planned reboot; verify nvidia-smi, then retry.")
     if ("nvidia" in text and "no such file or directory" in text
             and ("mount request" in text or "error mounting" in text)):
-        return ("NVIDIA CDI references a missing host mount (driver library or persistence socket). "
-                "Verify host nvidia-smi, then regenerate CDI via nvidia-cdi-refresh.service and retry.")
+        return DeploymentError("NVIDIA CDI references a missing host mount (driver library or persistence socket). "
+                               "Verify host nvidia-smi, then regenerate CDI via nvidia-cdi-refresh.service and retry.")
     if "unresolvable cdi" in text or "failed to inject cdi" in text or "cdi is not enabled" in text:
-        return ("Docker could not resolve the selected NVIDIA CDI device. Check native CDI support, "
-                "nvidia-ctk cdi list, and CFM_SLAVE_GPU_DEVICE.")
+        return DeploymentError("Docker could not resolve the selected NVIDIA CDI device. Check native CDI support, "
+                               "nvidia-ctk cdi list, and CFM_SLAVE_GPU_DEVICE.")
     if "cfm_gpu_check:models" in text:
-        return "The GPU probe could not read or verify the selected OCR models. Check the read-only model mount and pinned checksums."
+        return DeploymentError("The GPU probe could not read or verify the selected OCR models. Check the read-only model mount and pinned checksums.")
     if "cfm_gpu_check:cuda" in text:
-        return "The GPU device was visible, but CUDA OCR sessions could not initialize. Check the CUDA/provider dependencies and worker resource settings."
+        return DeploymentError("The GPU device was visible, but CUDA OCR sessions could not initialize. Check the CUDA/provider dependencies and worker resource settings.")
     if "cfm_gpu_check:nvml" in text or "failed to initialize nvml" in text:
-        return "The NVIDIA GPU is not usable in the CDI container. Check host nvidia-smi and the selected device's CDI configuration."
-    return otherwise
+        return DeploymentError("The NVIDIA GPU is not usable in the CDI container. Check host nvidia-smi and the selected device's CDI configuration.")
+    return DeploymentError(otherwise)
 
 
 def verify_host_driver(environment):
@@ -217,23 +222,54 @@ def probe_container(command, name, *, environment, diagnose=None, capture=False)
         raise
 
 
-def verify_gpu_before_build(service, project, *, environment):
-    verify_host_driver(environment)
+def inspect_local_image(reference, *, environment):
+    def diagnose(detail):
+        error = detail.strip().removeprefix("Error response from daemon: ")
+        if error == f"No such image: {reference}":
+            return LocalImageNotFound("The requested GPU worker image is missing from the local Docker image store.")
+        return DeploymentError("Docker could not inspect the local GPU worker image. Check Docker connectivity and access; no alternate image was selected.")
+
+    image = run(["docker", "image", "inspect", "--format", "{{.Id}}", reference],
+                environment=environment, timeout=30, capture=True, diagnose=diagnose).strip()
+    if not IMAGE_ID.fullmatch(image) or (IMAGE_ID.fullmatch(reference) and image != reference):
+        raise DeploymentError("Docker did not return the expected immutable GPU worker image ID.")
+    return image
+
+
+def gpu_probe_image(service, project, *, environment, initialize):
     ids = run(["docker", "ps", "-aq", "--no-trunc", "--filter", f"label=com.docker.compose.project={project}",
                "--filter", f"label=com.docker.compose.service={SERVICE}"],
               environment=environment, timeout=30, capture=True).split()
     if len(ids) > 1 or any(not re.fullmatch(r"[0-9a-f]{64}", value) for value in ids):
         raise DeploymentError("Cannot identify a unique existing GPU worker for the pre-build probe.")
     if ids:
-        reference = ["docker", "container", "inspect", "--format", "{{.Image}}", ids[0]]
-    else:
-        reference = ["docker", "image", "ls", "--quiet", "--no-trunc", "--filter", f"reference={service['image']}"]
-    image = run(reference, environment=environment, timeout=30, capture=True).strip()
-    if not ids and not image:
+        recorded = run(["docker", "container", "inspect", "--format", "{{.Image}}", ids[0]],
+                       environment=environment, timeout=30, capture=True).strip()
+        if not IMAGE_ID.fullmatch(recorded):
+            raise DeploymentError("The existing GPU worker did not report a valid immutable image ID.")
+        try:
+            return inspect_local_image(recorded, environment=environment)
+        except LocalImageNotFound:
+            pass
+    try:
+        image = inspect_local_image(service["image"], environment=environment)
+    except LocalImageNotFound as exc:
+        if ids:
+            raise DeploymentError("No local GPU probe image is available: the existing worker's image ID and the configured GPU image tag are both missing. Restore one locally before updating.") from exc
+        if not initialize:
+            raise DeploymentError("No local GPU probe image is available: no worker container or configured GPU image tag was found. Restore the local GPU image before updating.") from exc
         print("No local GPU worker image exists yet. The CUDA/container probe will validate the first candidate after build.")
+        return None
+    if ids:
+        print("The existing worker's image is missing locally. Checking the local GPU-tagged image before build.")
+    return image
+
+
+def verify_gpu_before_build(service, project, *, environment, initialize=False):
+    verify_host_driver(environment)
+    image = gpu_probe_image(service, project, environment=environment, initialize=initialize)
+    if image is None:
         return
-    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
-        raise DeploymentError("Could not identify an immutable GPU worker image for the pre-build probe.")
     model_mount = next(m for m in service["volumes"] if m["target"] == "/opt/rapidocr-models")
     fields = io.StringIO()
     csv.writer(fields, lineterminator="").writerow((
@@ -254,7 +290,7 @@ def verify_gpu_before_build(service, project, *, environment):
                     diagnose=lambda detail: gpu_diagnostic(detail, otherwise="The isolated NVIDIA CDI/CUDA probe could not start or complete. Check Docker native CDI and the worker's model/runtime prerequisites."))
 
 
-def deploy(env_file, *, gpu=False, dry_run=False, wait_seconds=240):
+def deploy(env_file, *, gpu=False, dry_run=False, wait_seconds=240, initialize=False):
     config, base, environment = configuration(env_file, gpu=gpu)
     model_options(config)
     project = validate_config(config, gpu=gpu)
@@ -279,7 +315,7 @@ def deploy(env_file, *, gpu=False, dry_run=False, wait_seconds=240):
     if gpu:
         print("Checking Docker host NVIDIA driver, native CDI and CUDA models before build...")
         try:
-            verify_gpu_before_build(config["services"][SERVICE], project, environment=environment)
+            verify_gpu_before_build(config["services"][SERVICE], project, environment=environment, initialize=initialize)
         except DeploymentError:
             print("GPU pre-build check failed; no candidate was built or worker recreated.", file=sys.stderr)
             raise

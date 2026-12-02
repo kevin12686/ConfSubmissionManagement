@@ -39,6 +39,9 @@ class WorkerDeploymentTests(unittest.TestCase):
         self.commands = []
         self.container_id = "1" * 64
         self.image = "sha256:" + "2" * 64
+        self.tag = "cfm-comparison-slave:gpu"
+        self.tag_image = "sha256:" + "3" * 64
+        self.image_results = {self.image: self.image, self.tag: self.tag_image}
         self.fail_stage = None
         self.owned_services = "comparison-slave\n"
         self.output = io.StringIO()
@@ -58,11 +61,20 @@ class WorkerDeploymentTests(unittest.TestCase):
             return self.owned_services
         if command[:3] == ["docker", "container", "inspect"]:
             return self.image
+        if command[:3] == ["docker", "image", "inspect"]:
+            result = self.image_results[command[-1]]
+            if result is None:
+                raise kwargs["diagnose"](f"\nError response from daemon: No such image: {command[-1]}\n")
+            if isinstance(result, Exception):
+                raise result
+            return result
         if "--status" in command:
             if self.fail_stage == "--status":
                 raise deployment.DeploymentError("unavailable")
             return "Worker runtime: version 1.31.1; backend cpu; state ready.\nEffective settings: {}\n"
         if self.fail_stage and self.fail_stage in command:
+            if kwargs.get("diagnose"):
+                raise kwargs["diagnose"]("simulated operation failure")
             raise deployment.DeploymentError("simulated operation failure")
         return ""
 
@@ -143,7 +155,7 @@ class WorkerDeploymentTests(unittest.TestCase):
         service = self.config["services"]["comparison-slave"]
         service["environment"]["CFM_OCR_BACKEND"] = "cuda"
         service["devices"] = ["nvidia.com/gpu=0"]
-        service["image"] = "cfm-comparison-slave:gpu"
+        service["image"] = self.tag
         service.update(mem_limit="8589934592", memswap_limit="8589934592", pids_limit=256)
 
     def test_gpu_prebuild_failure_and_recovery_never_cut_over_without_both_probes(self):
@@ -166,7 +178,7 @@ class WorkerDeploymentTests(unittest.TestCase):
                 def fail_probe(command, **options):
                     result = self.fake_run(command, **options)
                     if command[:2] == ["docker", "run"]:
-                        raise deployment.DeploymentError(options["diagnose"](failure))
+                        raise options["diagnose"](failure)
                     return result
 
                 self.runner.side_effect = fail_probe
@@ -202,16 +214,73 @@ class WorkerDeploymentTests(unittest.TestCase):
         self.assertEqual(command.count("--mount"), 1)
         self.assertNotIn("clients.json", " ".join(command))
         self.assertNotIn("/worker-data", " ".join(command))
+        image_lookups = [cmd[-1] for cmd in commands if cmd[:3] == ["docker", "image", "inspect"]]
+        self.assertEqual(image_lookups, [self.image])
+
+    def test_missing_recorded_gpu_image_probes_local_tag_by_id_before_build_and_candidate_validation(self):
+        self.configure_gpu()
+        self.image_results[self.image] = None
+        for failed_stage, expected_stages in (
+            ("run", ["probe"]),
+            ("--preflight", ["probe", "build", "--preflight"]),
+            (None, ["probe", "build", "--preflight", "up"]),
+        ):
+            with self.subTest(failed_stage=failed_stage):
+                self.commands.clear()
+                self.fail_stage = failed_stage
+                self.assertEqual(self.engine(gpu=True), int(failed_stage is not None))
+                commands = [cmd for cmd, _ in self.commands]
+                self.assertEqual([cmd[-1] for cmd in commands if cmd[:3] == ["docker", "image", "inspect"]],
+                                 [self.image, self.tag])
+                probe = next(cmd for cmd in commands if cmd[:2] == ["docker", "run"])
+                self.assertEqual(probe[-4], self.tag_image)
+                self.assertNotIn(self.tag, probe)
+                self.assertEqual(probe[probe.index("--pull") + 1], "never")
+                self.assertEqual([step for cmd in commands
+                                  for step in ("probe", "build", "--preflight", "up")
+                                  if (cmd[:2] == ["docker", "run"] if step == "probe" else step in cmd)],
+                                 expected_stages)
+        self.assertIn("Checking the local GPU-tagged image before build", self.output.getvalue())
+
+    def test_gpu_update_with_no_usable_local_image_stops_before_build(self):
+        self.configure_gpu()
+        self.image_results.update({self.image: None, self.tag: None})
+        for existing in ("comparison-slave\n", ""):
+            with self.subTest(existing=bool(existing)):
+                self.owned_services = existing
+                self.commands.clear()
+                self.assertEqual(self.engine(gpu=True), 1)
+                self.assertIn("No local GPU probe image is available", self.errors.getvalue())
+                self.assertFalse(any("build" in cmd or "up" in cmd or cmd[:2] == ["docker", "run"]
+                                     for cmd, _ in self.commands))
+
+    def test_gpu_worker_inspection_failure_is_not_a_missing_image(self):
+        self.configure_gpu()
+        for result in (deployment.DeploymentError("Docker connection lost"), "invalid-id", self.tag_image):
+            with self.subTest(result=result):
+                self.image_results[self.image] = result
+                self.commands.clear()
+                self.assertEqual(self.engine(gpu=True), 1)
+                self.assertFalse(any(self.tag in cmd or "build" in cmd for cmd, _ in self.commands))
+
+    def test_gpu_update_without_container_uses_local_tag_when_available(self):
+        self.configure_gpu()
+        self.owned_services = ""
+        self.assertEqual(self.engine(gpu=True), 0)
+        commands = [cmd for cmd, _ in self.commands]
+        self.assertEqual([cmd[-1] for cmd in commands if cmd[:3] == ["docker", "image", "inspect"]], [self.tag])
+        self.assertIn(self.tag_image, next(cmd for cmd in commands if cmd[:2] == ["docker", "run"]))
 
     def test_gpu_first_setup_defers_image_check_but_dry_run_never_contacts_gpu(self):
         self.configure_gpu()
         self.owned_services = ""
+        self.image_results[self.tag] = None
         self.assertEqual(self.engine(gpu=True, dry_run=True), 0)
         self.host_driver.assert_not_called()
         self.commands.clear()
-        self.assertEqual(self.engine(gpu=True), 0)
+        self.assertEqual(self.engine(gpu=True, initialize=True), 0)
         self.host_driver.assert_called_once()
-        self.assertTrue(any(cmd[:3] == ["docker", "image", "ls"] for cmd, _ in self.commands))
+        self.assertTrue(any(cmd[:3] == ["docker", "image", "inspect"] for cmd, _ in self.commands))
         self.assertFalse(any(cmd[:2] == ["docker", "run"] for cmd, _ in self.commands))
         self.assertIn("first candidate after build", self.output.getvalue())
 
@@ -386,6 +455,24 @@ class WorkerCommandBoundaryTests(unittest.TestCase):
             with self.assertRaises(deployment.DeploymentError) as raised:
                 deployment.run(["docker", "compose", "config"], environment={}, timeout=30, capture=True)
         self.assertNotIn("private-secret", str(raised.exception))
+
+    def test_image_inspect_classifies_only_the_requested_images_confirmed_absence(self):
+        reference = "sha256:" + "2" * 64
+        for stderr, expected in (
+            (f"Error response from daemon: No such image: {reference}", deployment.LocalImageNotFound),
+            ("Error response from daemon: No such image: another-image", deployment.DeploymentError),
+            ("permission denied while trying to connect to private-secret", deployment.DeploymentError),
+            ("", deployment.DeploymentError),
+        ):
+            def failed(command, **kwargs):
+                kwargs["stderr"].write(stderr.encode())
+                return subprocess.CompletedProcess(command, 1)
+
+            with self.subTest(stderr=stderr), patch.object(deployment.subprocess, "run", side_effect=failed):
+                with self.assertRaises(expected) as raised:
+                    deployment.inspect_local_image(reference, environment={})
+                self.assertIs(type(raised.exception), expected)
+                self.assertNotIn("private-secret", str(raised.exception))
 
     def test_gpu_diagnostics_explain_observed_errors_without_leaking_raw_output(self):
         for raw, phrase in (
